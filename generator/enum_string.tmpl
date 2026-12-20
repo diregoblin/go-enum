@@ -118,54 +118,9 @@ func (x {{.enum.Name}}) AppendText(b []byte) ([]byte, error) {
 }
 {{end}}
 
-{{ if .anySQLEnabled }}
+{{ if .sqlEnabled }}
 var err{{.enum.Name}}NilPtr = errors.New("value pointer is nil") // one per type for package clashes
-{{ end }}
-
-{{/* SQL stored as a string value */}}
-{{ if or .sql .sqlnullstr }}
-
-// Scan implements the Scanner interface.
-func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
-	if value == nil {
-		*x = {{.enum.Name}}("")
-		return
-	}
-
-	// A wider range of scannable types.
-	// driver.Value values at the top of the list for expediency
-	switch v := value.(type) {
-	case string:
-		*x, err = {{.parseName}}{{.enum.Name}}(v)
-	case []byte:
-		*x, err = {{.parseName}}{{.enum.Name}}(string(v))
-	case {{.enum.Name}}:
-		*x = v
-	case *{{.enum.Name}}:
-		if v == nil{
-			return err{{.enum.Name}}NilPtr
-		}
-		*x = *v
-	case *string:
-		if v == nil{
-			return err{{.enum.Name}}NilPtr
-		}
-		*x, err = {{.parseName}}{{.enum.Name}}(*v)
-	default:
-		return errors.New("invalid type for {{.enum.Name}}")
-	}
-
-	return
-}
-
-// Value implements the driver Valuer interface.
-func (x {{.enum.Name}}) Value() (driver.Value, error) {
-	return x.String(), nil
-}
-{{end}}
-
-{{/* SQL stored as an integer value */}}
-{{ if or .sqlint .sqlnullint }}
+{{ if .sqlScanInt }}
 var sqlInt{{.enum.Name}}Map = map[int64]{{.enum.Name}}{ {{ range $rIndex, $value := .enum.Values }}{{ if ne $value.Name "_"}}
 {{ $value.ValueInt }}: {{ $value.PrefixedName }},{{end}}
 {{- end}}
@@ -184,6 +139,7 @@ func lookupSqlInt{{.enum.Name}}(val int64) ({{.enum.Name}}, error){
 	return x, nil
 }
 
+{{end}}
 // Scan implements the Scanner interface.
 func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
 	if value == nil {
@@ -194,26 +150,32 @@ func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
 	// A wider range of scannable types.
 	// driver.Value values at the top of the list for expediency
 	switch v := value.(type) {
+{{- if .sqlScanInt }}
 	case int64:
 		*x, err = lookupSqlInt{{.enum.Name}}(v)
+{{- end }}
 	case string:
 		*x, err = {{.parseName}}{{.enum.Name}}(v)
 	case []byte:
+{{- if .sqlScanInt }}
 		if val, verr := strconv.ParseInt(string(v), 10, 64); verr == nil {
 			*x, err = lookupSqlInt{{.enum.Name}}(val)
 		} else {
-			// try parsing the value as a string
-		*x, err = {{.parseName}}{{.enum.Name}}(string(v))
+			*x, err = {{.parseName}}{{.enum.Name}}(string(v))
 		}
+{{- else }}
+		*x, err = {{.parseName}}{{.enum.Name}}(string(v))
+{{- end }}
 	case {{.enum.Name}}:
 		*x = v
-	case int:
-		*x, err = lookupSqlInt{{.enum.Name}}(int64(v))
 	case *{{.enum.Name}}:
 		if v == nil{
 			return err{{.enum.Name}}NilPtr
 		}
 		*x = *v
+{{- if .sqlScanInt }}
+	case int:
+		*x, err = lookupSqlInt{{.enum.Name}}(int64(v))
 	case uint:
 		*x, err = lookupSqlInt{{.enum.Name}}(int64(v))
 	case uint64:
@@ -245,6 +207,7 @@ func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
 			return err{{.enum.Name}}NilPtr
 		}
 		*x, err = lookupSqlInt{{.enum.Name}}(int64(*v))
+{{- end }}
 	case *string:
 		if v == nil{
 			return err{{.enum.Name}}NilPtr
@@ -259,11 +222,15 @@ func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
 
 // Value implements the driver Valuer interface.
 func (x {{.enum.Name}}) Value() (driver.Value, error) {
+{{- if .sqlValueAsInt }}
 	val, ok := sqlInt{{.enum.Name}}Value[x]
 	if !ok{
 		return nil, ErrInvalid{{.enum.Name}}
 	}
 	return int64(val), nil
+{{- else }}
+	return x.String(), nil
+{{- end }}
 }
 
 {{end}}
@@ -288,7 +255,7 @@ func (x *{{.enum.Name}}) Type() string {
 }
 {{end}}
 
-{{ if or .sqlnullint .sqlnullstr }}
+{{ if .sqlNullEnabled }}
 type Null{{.enum.Name}} struct{
 	{{.enum.Name}}	{{.enum.Name}}
 	Valid 					bool{{/* Add some info as to whether this value was set during unmarshalling or not */}}{{if .marshal }}
@@ -313,7 +280,7 @@ func (x *Null{{.enum.Name}}) Scan(value interface{}) (err error) {
 	return
 }
 
-{{ if .sqlnullint }}
+{{ if .sqlNullValueAsInt }}
 // Value implements the driver Valuer interface.
 func (x Null{{.enum.Name}}) Value() (driver.Value, error) {
 	if !x.Valid{
@@ -349,6 +316,7 @@ func (n *Null{{.enum.Name}}) UnmarshalJSON(b []byte) error {
 	if err != nil{
 		return err
 	}
+{{- template "_go_enum_jsonInteger" . }}
 	err = n.Scan(x)
 	return err
 }
@@ -356,7 +324,7 @@ func (n *Null{{.enum.Name}}) UnmarshalJSON(b []byte) error {
 
 {{ end }}
 
-{{ if and .sqlnullint .sqlnullstr }}
+{{ if .sqlNullStrEnabled }}
 type Null{{.enum.Name}}Str struct {
 	Null{{.enum.Name}}
 }
@@ -385,14 +353,7 @@ func (n Null{{.enum.Name}}Str) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON correctly deserializes a Null{{.enum.Name}} from JSON.
 func (n *Null{{.enum.Name}}Str) UnmarshalJSON(b []byte) error {
-	n.Set = true
-	var x interface{}
-	err := json.Unmarshal(b, &x)
-	if err != nil{
-		return err
-	}
-	err = n.Scan(x)
-	return err
+	return n.Null{{.enum.Name}}.UnmarshalJSON(b)
 }
 {{ end }}
 {{ end }}

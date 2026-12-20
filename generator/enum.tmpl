@@ -137,7 +137,7 @@ func (x {{.enum.Name}}) AppendText(b []byte) ([]byte, error) {
 }
 {{end}}
 
-{{ if or .sql .sqlnullint .sqlnullstr}}
+{{ if .sqlEnabled }}
 var err{{.enum.Name}}NilPtr = errors.New("value pointer is nil") // one per type for package clashes
 
 // Scan implements the Scanner interface.
@@ -192,7 +192,7 @@ func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
 		}
 		return strconv.ErrRange
 	}
-{{if .sqlnullint }}
+{{if .sqlScanInt }}
 	scanString{{.enum.Name}} := func(value string) error {
 		parsed, err := {{.parseName}}{{.enum.Name}}(value)
 		if err == nil {
@@ -298,7 +298,7 @@ func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
 			return strconv.ErrRange
 		}
 	}
-{{if .sqlnullint }}
+{{if .sqlScanInt }}
 	scanString{{.enum.Name}} := func(value string) error {
 		parsed, err := {{.parseName}}{{.enum.Name}}(value)
 		if err == nil {
@@ -337,9 +337,9 @@ func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
 	case int64:
 		return scanSigned{{.enum.Name}}(v)
 	case string:
-{{if .sqlnullint }}		return scanString{{.enum.Name}}(v){{else}}		*x, err = {{.parseName}}{{.enum.Name}}(v){{end}}
+{{if .sqlScanInt }}		return scanString{{.enum.Name}}(v){{else}}		*x, err = {{.parseName}}{{.enum.Name}}(v){{end}}
 	case []byte:
-{{if .sqlnullint }}		return scanString{{.enum.Name}}(string(v)){{else}}		*x, err = {{.parseName}}{{.enum.Name}}(string(v)){{end}}
+{{if .sqlScanInt }}		return scanString{{.enum.Name}}(string(v)){{else}}		*x, err = {{.parseName}}{{.enum.Name}}(string(v)){{end}}
 	case {{.enum.Name}}:
 		*x = v
 	case int:
@@ -384,13 +384,13 @@ func (x *{{.enum.Name}}) Scan(value interface{}) (err error) {
 		if v == nil{
 			return err{{.enum.Name}}NilPtr
 		}
-{{if .sqlnullint }}		return scanString{{.enum.Name}}(*v){{else}}		*x, err = {{.parseName}}{{.enum.Name}}(*v){{end}}
+{{if .sqlScanInt }}		return scanString{{.enum.Name}}(*v){{else}}		*x, err = {{.parseName}}{{.enum.Name}}(*v){{end}}
 	}
 	
 	return 
 }
 
-{{ if or .sql .sqlnullstr }}
+{{ if not .sqlValueAsInt }}
 // Value implements the driver Valuer interface.
 func (x {{.enum.Name}}) Value() (driver.Value, error) {
 	return x.String(), nil
@@ -424,7 +424,7 @@ func (x *{{.enum.Name}}) Type() string {
 }
 {{end}}
 
-{{ if or .sqlnullint .sqlnullstr }}
+{{ if .sqlNullEnabled }}
 type Null{{.enum.Name}} struct{
 	{{.enum.Name}}	{{.enum.Name}}
 	Valid 					bool{{/* Add some info as to whether this value was set during unmarshalling or not */}}{{if .marshal }}
@@ -449,7 +449,7 @@ func (x *Null{{.enum.Name}}) Scan(value interface{}) (err error) {
 	return
 }
 
-{{ if .sqlnullint }}
+{{ if .sqlNullValueAsInt }}
 // Value implements the driver Valuer interface.
 func (x Null{{.enum.Name}}) Value() (driver.Value, error) {
 	if !x.Valid{
@@ -486,6 +486,7 @@ func (n *Null{{.enum.Name}}) UnmarshalJSON(b []byte) error {
 	if err != nil{
 		return err
 	}
+{{- template "_go_enum_jsonInteger" . }}
 	err = n.Scan(x)
 	return err
 }
@@ -493,7 +494,7 @@ func (n *Null{{.enum.Name}}) UnmarshalJSON(b []byte) error {
 
 {{ end }}
 
-{{ if and .sqlnullint .sqlnullstr }}
+{{ if .sqlNullStrEnabled }}
 type Null{{.enum.Name}}Str struct {
 	Null{{.enum.Name}}
 }
@@ -522,14 +523,7 @@ func (n Null{{.enum.Name}}Str) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON correctly deserializes a Null{{.enum.Name}} from JSON.
 func (n *Null{{.enum.Name}}Str) UnmarshalJSON(b []byte) error {
-	n.Set = true
-	var x interface{}
-	err := json.Unmarshal(b, &x)
-	if err != nil{
-		return err
-	}
-	err = n.Scan(x)
-	return err
+	return n.Null{{.enum.Name}}.UnmarshalJSON(b)
 }
 {{ end }}
 {{ end }}
@@ -562,6 +556,67 @@ func {{.enum.Name}}Values() []{{.enum.Name}} {
 {{ end -}}
 
 {{end}}
+
+{{- define "_go_enum_jsonInteger" }}
+{{- $spec := intSpec .enum.Type }}
+{{- $named := and (not $spec.Known) (not (eq .enum.Type "string" "float32" "float64")) }}
+{{- $wide := or $spec.FullWidth (eq .enum.Type "int" "uint" "uintptr") }}
+{{- if or $wide $named (and .sqlnullint (eq .enum.Type "string")) }}
+	// Decoding into an interface can round integer IDs, even down to exactly 2^53.
+	if f, ok := x.(float64); ok && math.Abs(f) >= 1<<53 {
+{{- if $named }}
+		kind := reflect.TypeOf(n.{{.enum.Name}}).Kind()
+		if kind==reflect.Float32 || kind==reflect.Float64 {
+			return n.Scan(x)
+		}
+{{- end }}
+		token := strings.TrimSpace(string(b))
+		if strings.ContainsAny(token, ".eE") {
+			// The JSON decoder already checked the syntax. Move the decimal
+			// point in the original token and truncate towards zero as in Scan.
+			digits := strings.TrimPrefix(token, "-")
+			scale := 0
+			if e := strings.IndexAny(digits, "eE"); e >= 0 {
+				scale, err = strconv.Atoi(digits[e+1:])
+				digits = digits[:e]
+			}
+			if dot := strings.IndexByte(digits, '.'); dot >= 0 {
+				scale -= len(digits)-dot-1
+				digits = digits[:dot]+digits[dot+1:]
+			}
+			digits = strings.TrimLeft(digits, "0")
+			// The widest uint64 has twenty digits. Bound allocations even
+			// when the exponent is much larger than the destination type.
+			if err != nil || scale > 20-len(digits) || scale <= -len(digits) {
+				n.Valid = false
+				return strconv.ErrRange
+			}
+			if scale < 0 {
+				token = digits[:len(digits)+scale]
+			} else {
+				token = digits+strings.Repeat("0", scale)
+			}
+			if f < 0 {
+				token = "-"+token
+			}
+		}
+{{- if $named }}
+		switch kind {
+		case reflect.Int, reflect.Int64:
+			x, err = strconv.ParseInt(token, 10, 64)
+		case reflect.Uint, reflect.Uint64, reflect.Uintptr:
+			x, err = strconv.ParseUint(token, 10, 64)
+		}
+{{- else }}
+		x, err = strconv.{{if $spec.Unsigned}}ParseUint{{else}}ParseInt{{end}}(token, 10, 64)
+{{- end }}
+		if err != nil {
+			n.Valid = false
+			return strconv.ErrRange
+		}
+	}
+{{- end }}
+{{- end }}
 
 {{- define "sqlIntValue"}}
 {{- $valSpec := intSpec .type }}
